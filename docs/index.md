@@ -3,6 +3,7 @@
 layout: home
 head:
   - [link, { rel: canonical, href: "https://redisroaring.com/" }]
+  - [meta, { name: author, content: "Antonio Viggiano" }]
   - [meta, { property: "og:type", content: website }]
   - [meta, { property: "og:site_name", content: "Redis Roaring" }]
   - [meta, { property: "og:title", content: "Redis Roaring – Compressed bitmaps in Redis 8.12" }]
