@@ -30,7 +30,18 @@ features:
     link: /guide/what-is-roaring-bitmap
 ---
 
-Maintenance of the standalone module focuses on critical fixes and migration support. [Redis 8.12.0 release notes](https://github.com/redis/redis/releases/tag/8.12.0)
+## From redis-roaring to Redis core
+
+The [official Redis 8.12 blog post](https://redis.io/blog/more-room-for-your-data-and-simpler-application-workflows-in-redis-812/)
+credits Antonio Viggiano, creator of `redis-roaring`, with bringing optional
+Roaring compression to Redis core. It shows how to use `BITOP AND` and
+`BITCOUNT` to count shoppers who viewed a product and opted in to offers.
+
+In Redis’s benchmark, the server handled 5.4× as many `BITCOUNT` operations
+per second and used 57% less memory with Roaring compression enabled.
+
+Maintenance of the standalone module focuses on critical fixes and migration support.
+[Redis 8.12.0 release notes](https://github.com/redis/redis/releases/tag/8.12.0)
 
 ## Contributors
 
