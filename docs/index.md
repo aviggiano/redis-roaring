@@ -1,6 +1,19 @@
 ---
 # https://vitepress.dev/reference/default-theme-home-page
 layout: home
+head:
+  - [link, { rel: canonical, href: "https://redisroaring.com/" }]
+  - [meta, { property: "og:type", content: website }]
+  - [meta, { property: "og:site_name", content: "Redis Roaring" }]
+  - [meta, { property: "og:title", content: "Redis Roaring – Compressed bitmaps in Redis 8.12" }]
+  - [meta, { property: "og:description", content: "Documentation for the redis-roaring module and a guide to migrating to native Roaring bitmaps in Redis." }]
+  - [meta, { property: "og:url", content: "https://redisroaring.com/" }]
+  - [meta, { property: "og:image", content: "https://redisroaring.com/og-image.png" }]
+  - [meta, { property: "og:image:type", content: "image/png" }]
+  - [meta, { property: "og:image:width", content: "1200" }]
+  - [meta, { property: "og:image:height", content: "630" }]
+  - [meta, { property: "og:image:alt", content: "Redis Roaring and its bitmap logo" }]
+  - [meta, { name: "twitter:card", content: summary_large_image }]
 
 hero:
   name: "Redis Roaring"
@@ -30,18 +43,8 @@ features:
     link: /guide/what-is-roaring-bitmap
 ---
 
-## From redis-roaring to Redis core
-
-The [official Redis 8.12 blog post](https://redis.io/blog/more-room-for-your-data-and-simpler-application-workflows-in-redis-812/)
-credits Antonio Viggiano, creator of `redis-roaring`, with bringing optional
-Roaring compression to Redis core. It shows how to use `BITOP AND` and
-`BITCOUNT` to count shoppers who viewed a product and opted in to offers.
-
-In Redis’s benchmark, the server handled 5.4× as many `BITCOUNT` operations
-per second and used 57% less memory with Roaring compression enabled.
-
-Maintenance of the standalone module focuses on critical fixes and migration support.
-[Redis 8.12.0 release notes](https://github.com/redis/redis/releases/tag/8.12.0)
+The [official Redis 8.12 blog post](https://redis.io/blog/more-room-for-your-data-and-simpler-application-workflows-in-redis-812/) explains how `redis-roaring` brought compressed bitmaps to Redis core.
+Maintenance of the standalone module focuses on critical fixes and migration support. [Redis 8.12.0 release notes](https://github.com/redis/redis/releases/tag/8.12.0)
 
 ## Contributors
 
