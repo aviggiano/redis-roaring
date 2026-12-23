@@ -1039,6 +1039,10 @@ class RedisProcess:
         ]
         if self.cluster:
             args.extend(["--cluster-enabled", "yes", "--cluster-announce-ip", "127.0.0.1"])
+            if self.module_path is None:
+                # Redis 8.12 requires explicit opt-in for the non-TLS bus
+                # on these loopback-only test nodes. Older sources lack it.
+                args.extend(["--cluster-bus-port-protected-mode", "no"])
         if self.module_path is not None:
             args.extend(["--loadmodule", str(self.module_path)])
         self.proc = subprocess.Popen(
