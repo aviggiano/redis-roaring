@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import hashlib
 import json
 import os
@@ -18,13 +19,15 @@ import socket
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
 
 NATIVE_V1_MAX_BIT = 4294967295
 MANIFEST_VERSION = 1
+CLUSTER_SLOTS = 16384
 
 # DUMP/RESTORE payload for an empty native bitmap: RDB_TYPE_BITMAP (33),
 # logical byte length 0, the 8-byte CRoaring64 portable blob of an empty
@@ -34,8 +37,10 @@ MANIFEST_VERSION = 1
 # replacing the removed BITMAP CONVERT command.
 EMPTY_NATIVE_BITMAP_PAYLOAD = bytes.fromhex("21000800000000000000000f000000000000000000")
 
-# Scratch key used by the preflight seed probe, removed as soon as it is checked.
+# Delete the probe immediately after checking it. Let Redis expire it if a
+# disconnect or slot transfer interrupts cleanup.
 SEED_PROBE_KEY = b"__bitmap_migrate_seed_probe__"
+SEED_PROBE_TTL_MS = 60_000
 
 
 class MigrateError(RuntimeError):
@@ -44,6 +49,33 @@ class MigrateError(RuntimeError):
 
 class RedisError(MigrateError):
     pass
+
+
+class ClusterError(MigrateError):
+    """The slot map is unsafe to use, even with --keep-going."""
+
+
+def key_slot(key: bytes) -> int:
+    # Redis hashes the whole key if the first brace pair is empty or unclosed.
+    start = key.find(b"{")
+    if start >= 0:
+        end = key.find(b"}", start + 1)
+        if end > start + 1:
+            key = key[start + 1:end]
+    return binascii.crc_hqx(key, 0) % CLUSTER_SLOTS
+
+
+@lru_cache(maxsize=1)
+def slot_tags() -> dict[int, bytes]:
+    # Use short deterministic tags even for binary keys containing stray braces.
+    # Generate the table once, instead of searching for a collision per key.
+    tags: dict[int, bytes] = {}
+    candidate = 0
+    while len(tags) < CLUSTER_SLOTS:
+        tag = str(candidate).encode("ascii")
+        tags.setdefault(key_slot(tag), b"{" + tag + b"}")
+        candidate += 1
+    return tags
 
 
 def encode_resp(parts: list[Any]) -> bytes:
@@ -65,6 +97,10 @@ def decode_text(value: Any) -> str:
     if isinstance(value, bytes):
         return value.decode("utf-8", "replace")
     return str(value)
+
+
+def parse_info(reply: Any) -> dict[str, str]:
+    return dict(line.split(":", 1) for line in decode_text(reply).splitlines() if ":" in line)
 
 
 def parse_uint(value: Any, field: str) -> int:
@@ -188,7 +224,11 @@ class RespConnection:
         if prefix == b"+":
             return self._read_line().decode("utf-8", "replace")
         if prefix == b"-":
-            raise RedisError(self._read_line().decode("utf-8", "replace"))
+            error = self._read_line().decode("utf-8", "replace")
+            if error.split(" ", 1)[0] in {"MOVED", "ASK", "TRYAGAIN", "CLUSTERDOWN", "MASTERDOWN"}:
+                # Retrying on a different node cannot repair an incomplete SCAN.
+                raise ClusterError(f"{self.endpoint.name} cluster is unstable: {error}")
+            raise RedisError(error)
         if prefix == b":":
             return int(self._read_line())
         if prefix == b",":
@@ -252,6 +292,83 @@ class RedisClient:
     def execute(self, command: list[Any]) -> Any:
         with self.connection() as conn:
             return conn.command(command)
+
+
+class ClusterTopology:
+    """A fixed routing table for one side of the migration, including SCAN."""
+
+    def __init__(self, seed: RedisClient):
+        self.owners, endpoints = self.read_slots(seed)
+        self.primaries = {node: RedisClient(endpoint) for node, endpoint in endpoints.items()}
+        self.check_stable()
+
+    @staticmethod
+    def read_slots(client: RedisClient) -> tuple[list[str], dict[str, RedisEndpoint]]:
+        # CLUSTER SLOTS works on Redis 6.2 as well as native bitmap targets.
+        reply = client.execute(["CLUSTER", "SLOTS"])
+        endpoint = client.endpoint
+        malformed = f"{endpoint.name}: invalid CLUSTER SLOTS reply"
+        if not isinstance(reply, list):
+            raise ClusterError(malformed)
+        owners = [""] * CLUSTER_SLOTS
+        endpoints: dict[str, RedisEndpoint] = {}
+        for row in reply:
+            if not isinstance(row, list) or len(row) < 3:
+                raise ClusterError(malformed)
+            start, end, primary = row[:3]  # remaining entries are replicas
+            start = parse_uint(start, "first slot")
+            end = parse_uint(end, "last slot")
+            if start > end or end >= CLUSTER_SLOTS or any(owners[start:end + 1]):
+                raise ClusterError(f"{endpoint.name}: invalid or overlapping slot range {start}-{end}")
+            if not isinstance(primary, list) or len(primary) < 3:
+                raise ClusterError(malformed)
+            host = decode_text(primary[0]) or endpoint.host
+            port = parse_uint(primary[1], "primary port")
+            node = decode_text(primary[2])
+            if host == "?" or not 0 < port <= 65535 or not node:
+                raise ClusterError(f"{endpoint.name}: missing primary address or ID for slot {start}")
+            address = replace(endpoint, host=host, port=port)
+            if endpoints.setdefault(node, address) != address:
+                raise ClusterError(f"{endpoint.name}: inconsistent addresses for primary {node}")
+            owners[start:end + 1] = [node] * (end - start + 1)
+        if "" in owners:
+            raise ClusterError(f"{endpoint.name}: incomplete cluster slot map (missing slot {owners.index('')})")
+        return owners, endpoints
+
+    def check_stable(self) -> None:
+        for node, client in self.primaries.items():
+            label = f"{client.endpoint.name} primary {node}"
+            info = parse_info(client.execute(["CLUSTER", "INFO"]))
+            if info.get("cluster_state") != "ok" or info.get("cluster_slots_ok") != str(CLUSTER_SLOTS):
+                raise ClusterError(f"{label}: cluster is not healthy")
+            if info.get("cluster_slot_migration_active_tasks", "0") != "0":
+                raise ClusterError(f"{label}: atomic slot migration in progress")
+
+            # Legacy slot transfers are only visible on the participating nodes.
+            nodes = decode_text(client.execute(["CLUSTER", "NODES"])).splitlines()
+            for line in nodes:
+                fields = line.split()
+                if len(fields) < 8 or "myself" not in fields[2].split(","):
+                    continue
+                if fields[0] != node or "master" not in fields[2].split(","):
+                    raise ClusterError(f"{label}: unexpected node ID or role")
+                if any(slot.startswith("[") for slot in fields[8:]):
+                    raise ClusterError(f"{label}: slot migration in progress")
+                break
+            else:
+                raise ClusterError(f"{label}: missing local node in CLUSTER NODES")
+
+            owners, _ = self.read_slots(client)
+            if owners != self.owners:
+                raise ClusterError(f"{label}: cluster slot ownership changed or primaries disagree")
+
+    def owner(self, key: bytes) -> RedisClient:
+        return self.primaries[self.owners[key_slot(key)]]
+
+    def probes(self) -> Iterator[tuple[RedisClient, bytes]]:
+        for node, client in self.primaries.items():
+            slot = self.owners.index(node)
+            yield client, SEED_PROBE_KEY + b":" + slot_tags()[slot]
 
 
 @dataclass
@@ -370,6 +487,8 @@ class BitmapMigrator:
             )
         )
         self.manifest = Manifest.load_or_create(Path(args.manifest), args, args.resume)
+        self.source_cluster: Optional[ClusterTopology] = None
+        self.target_cluster: Optional[ClusterTopology] = None
         self.summary = {
             "scanned": 0,
             "non_roaring": 0,
@@ -389,6 +508,7 @@ class BitmapMigrator:
         dbs = self.discover_dbs()
         for db in dbs:
             self.migrate_db(db)
+        self.check_clusters()
         self.print_summary()
         return 1 if self.summary["failed"] else 0
 
@@ -397,19 +517,19 @@ class BitmapMigrator:
         self.target.execute(["PING"])
         if self.args.apply and not self.args.assume_frozen and not self.args.allow_live_copy:
             raise MigrateError("--apply requires --assume-frozen or --allow-live-copy")
-        if self.cluster_enabled(self.source) and not self.args.allow_cluster:
-            raise MigrateError("source cluster mode is enabled; this tool does not migrate cluster targets unless --allow-cluster is set")
-        if self.cluster_enabled(self.target) and not self.args.allow_cluster:
-            raise MigrateError("target cluster mode is enabled; this tool does not migrate cluster targets unless --allow-cluster is set")
-        if self.args.allow_cluster:
-            raise MigrateError("cluster migration is not implemented yet; rerun against standalone masters or omit --allow-cluster")
+        self.source_cluster = self.discover_cluster(self.source)
+        self.target_cluster = self.discover_cluster(self.target)
         # Only --apply, so a dry run still leaves the target untouched. A dry run
         # therefore cannot report a stale seed payload; see the migration contract.
         if self.args.apply:
-            for db in self.discover_dbs():
-                self.verify_native_bitmap_seed(db)
+            if self.target_cluster:
+                for primary, probe_key in self.target_cluster.probes():
+                    self.verify_native_bitmap_seed(primary, probe_key)
+            else:
+                for db in self.discover_dbs():
+                    self.verify_native_bitmap_seed(self.target.with_db(db), SEED_PROBE_KEY)
 
-    def verify_native_bitmap_seed(self, db: int) -> None:
+    def verify_native_bitmap_seed(self, target: RedisClient, probe_key: bytes) -> None:
         """Check that the target still accepts the empty native bitmap seed.
 
         Every key is built on top of a RESTORE of EMPTY_NATIVE_BITMAP_PAYLOAD, a
@@ -421,24 +541,24 @@ class BitmapMigrator:
         The probe runs in the database the migration will write to, so it never
         touches a database the operator did not put in scope.
         """
-        target = self.target.with_db(db)
+        db = target.endpoint.db
         try:
-            exists = parse_uint(target.execute(["EXISTS", SEED_PROBE_KEY]), "EXISTS probe")
+            exists = parse_uint(target.execute(["EXISTS", probe_key]), "EXISTS probe")
         except RedisError as exc:
             raise MigrateError(
                 f"target rejected the preflight probe in db {db}: {exc}"
             ) from exc
         if exists:
             raise MigrateError(
-                f"preflight probe key {key_to_text(SEED_PROBE_KEY)} already exists on "
-                f"the target in db {db}; delete it and rerun (add --resume if a "
-                "manifest was already written) so preflight cannot touch real data"
+                f"preflight probe key {key_to_text(probe_key)} already exists on "
+                f"the target in db {db}. Wait for a previous probe to expire or "
+                "check who owns the key before retrying"
             )
 
         # No REPLACE: the key was just shown to be absent, so a BUSYKEY here means
         # something else created it and the probe must not clobber it.
         try:
-            target.execute(["RESTORE", SEED_PROBE_KEY, "0", EMPTY_NATIVE_BITMAP_PAYLOAD])
+            target.execute(["RESTORE", probe_key, SEED_PROBE_TTL_MS, EMPTY_NATIVE_BITMAP_PAYLOAD])
         except RedisError as exc:
             if not is_bad_payload_error(exc):
                 # Permissions, a read-only replica, a racing writer: regenerating the
@@ -446,7 +566,7 @@ class BitmapMigrator:
                 raise MigrateError(
                     f"target rejected the empty native bitmap seed probe in db {db}: {exc}"
                 ) from exc
-            if not self.target_has_native_bitmaps():
+            if not self.target_has_native_bitmaps(target):
                 raise MigrateError(
                     f"target rejected the empty native bitmap seed payload ({exc}) and "
                     "does not look like a Redis build with a native bitmap type; check "
@@ -460,18 +580,18 @@ class BitmapMigrator:
             ) from exc
 
         # The probe key is ours from here: it did not exist and this RESTORE created it.
-        def delete_probe() -> Optional[RedisError]:
+        def delete_probe() -> Optional[Exception]:
             try:
-                target.execute(["DEL", SEED_PROBE_KEY])
-            except RedisError as exc:
+                target.execute(["DEL", probe_key])
+            except (MigrateError, OSError) as exc:
                 return exc
             return None
 
         try:
-            kind = decode_text(target.execute(["TYPE", SEED_PROBE_KEY]))
+            kind = decode_text(target.execute(["TYPE", probe_key]))
             if kind == "none":
                 raise MigrateError(
-                    f"preflight probe key {key_to_text(SEED_PROBE_KEY)} disappeared in "
+                    f"preflight probe key {key_to_text(probe_key)} disappeared in "
                     f"db {db} before it could be checked; rerun against a target that is "
                     "not evicting or expiring keys from under the migration"
                 )
@@ -486,33 +606,44 @@ class BitmapMigrator:
             delete_probe()
             raise
 
-        # On the success path a failed cleanup is not cosmetic: the probe key is
-        # reserved, so leaving it behind aborts every later run.
+        # A failed DEL can also prevent cleanup of build and temporary keys.
         cleanup_error = delete_probe()
         if cleanup_error is not None:
             raise MigrateError(
                 f"preflight could not delete its probe key "
-                f"{key_to_text(SEED_PROBE_KEY)} in db {db} ({cleanup_error}); "
-                "delete it before rerunning"
+                f"{key_to_text(probe_key)} in db {db} ({cleanup_error}). "
+                "Resolve the error and wait for the probe to expire before retrying"
             ) from cleanup_error
 
-    def target_has_native_bitmaps(self) -> bool:
+    def target_has_native_bitmaps(self, target: RedisClient) -> bool:
         """Best-effort check that the target is a build with a native bitmap type."""
         try:
-            reply = self.target.execute(["CONFIG", "GET", "bitmap-default-roaring"])
+            reply = target.execute(["CONFIG", "GET", "bitmap-default-roaring"])
         except RedisError:
             return True
         return bool(reply)
 
-    def cluster_enabled(self, client: RedisClient) -> bool:
+    def discover_cluster(self, client: RedisClient) -> Optional[ClusterTopology]:
+        # Never mistake an inaccessible INFO section for a standalone source:
+        # SCAN on a single cluster node could silently omit most keys.
         try:
-            raw = decode_text(client.execute(["INFO", "cluster"]))
-        except RedisError:
-            return False
-        for line in raw.splitlines():
-            if line.startswith("cluster_enabled:"):
-                return line.split(":", 1)[1].strip() == "1"
-        return False
+            enabled = parse_info(client.execute(["INFO", "cluster"])).get("cluster_enabled")
+        except (RedisError, OSError) as exc:
+            raise MigrateError(f"{client.endpoint.name}: INFO cluster failed: {exc}") from exc
+        if enabled == "0":
+            return None
+        if enabled != "1":
+            raise MigrateError(f"{client.endpoint.name}: cannot determine cluster mode from INFO cluster")
+        if not self.args.allow_cluster:
+            raise MigrateError(f"{client.endpoint.name} cluster mode is enabled; rerun with --allow-cluster")
+        if self.args.all_dbs or any(self.args.db):
+            raise MigrateError("cluster migration requires DB 0 on both endpoints; omit --all-dbs and nonzero --db")
+        return ClusterTopology(client)
+
+    def check_clusters(self) -> None:
+        for cluster in (self.source_cluster, self.target_cluster):
+            if cluster:
+                cluster.check_stable()
 
     def discover_dbs(self) -> list[int]:
         if self.args.all_dbs:
@@ -538,10 +669,9 @@ class BitmapMigrator:
             self.summary["scanned"] += 1
             try:
                 self.migrate_key(source, target, db, key)
-            except RedisError as exc:
-                self.record_failure(db, key, str(exc))
-                if not self.args.keep_going:
-                    raise
+            except ClusterError:
+                # Preserve the last durable state for --resume with a fresh map.
+                raise
             except MigrateError as exc:
                 self.record_failure(db, key, str(exc))
                 if not self.args.keep_going:
@@ -560,6 +690,16 @@ class BitmapMigrator:
                         yield key
             return
 
+        if self.source_cluster:
+            for primary in self.source_cluster.primaries.values():
+                yield from self.scan_keys(primary)
+        else:
+            yield from self.scan_keys(source)
+        if self.args.apply:
+            # Recheck both maps after the SCAN snapshot, before copying any keys.
+            self.check_clusters()
+
+    def scan_keys(self, source: RedisClient) -> Iterator[bytes]:
         cursor = 0
         with source.connection() as conn:
             while True:
@@ -572,10 +712,11 @@ class BitmapMigrator:
                 cursor = parse_uint(reply[0], "SCAN cursor")
                 keys = reply[1] or []
                 for key in keys:
-                    if isinstance(key, bytes):
-                        yield key
-                    else:
-                        yield str(key).encode("utf-8")
+                    if not isinstance(key, bytes):
+                        key = str(key).encode("utf-8")
+                    if self.source_cluster and self.source_cluster.owner(key) is not source:
+                        raise ClusterError(f"source SCAN returned a key outside its primary's slots: {key_to_text(key)}")
+                    yield key
                 if cursor == 0:
                     break
 
@@ -585,7 +726,10 @@ class BitmapMigrator:
     def migrate_key(self, source: RedisClient, target: RedisClient, db: int, key: bytes) -> None:
         entry_id = self.entry_id(db, key)
         existing = self.manifest.get(entry_id)
-        refresh_committed = self.should_refresh_committed_entry(existing)
+        refresh_live = self.should_refresh_live_copy(existing)
+        # Only a recorded commit authorizes replacement. A redirect during
+        # commit can leave the destination's ownership uncertain.
+        refresh_committed = bool(existing and existing.get("state") == "committed" and refresh_live)
         if existing and existing.get("state") in {"committed", "skipped"} and not refresh_committed:
             self.summary["resumed"] += 1
             return
@@ -593,6 +737,8 @@ class BitmapMigrator:
             self.summary["resumed"] += 1
             return
 
+        if self.source_cluster:
+            source = self.source_cluster.owner(key)
         info = self.detect_source(source, db, key)
         if info is None:
             if self.args.key or self.args.key_file or self.args.strict_scan:
@@ -601,8 +747,14 @@ class BitmapMigrator:
             return
 
         dest_key = self.destination_key(key)
-        build_key = self.manifest_key(db, key, b"build")
-        temp_key = self.manifest_key(db, key, b"tmp")
+        # Pin the whole import, including pipelines and resume, to the owner
+        # of the final name. Prefixes and suffixes can change the slot.
+        tag = b""
+        if self.target_cluster:
+            target = self.target_cluster.owner(dest_key)
+            tag = slot_tags()[key_slot(dest_key)] + b":"
+        build_key = self.manifest_key(db, key, tag + b"build")
+        temp_key = self.manifest_key(db, key, tag + b"tmp")
         entry = self.base_entry(info, dest_key, build_key, temp_key)
 
         if info.max_offset > NATIVE_V1_MAX_BIT:
@@ -628,7 +780,9 @@ class BitmapMigrator:
             print(f"DRY-RUN db={db} key={key_to_text(key)} type={info.source_type} count={info.cardinality}")
             return
 
-        if existing and self.args.resume:
+        # A live import's saved offsets can be stale even when the frozen
+        # source still has the same cardinality and bounds.
+        if existing and self.args.resume and not refresh_live:
             if self.resume_imported_key(target, info, existing, dest_key, temp_key):
                 return
 
@@ -654,8 +808,8 @@ class BitmapMigrator:
         self.summary["migrated"] += 1
         print(f"MIGRATED db={db} key={key_to_text(key)} count={info.cardinality}")
 
-    def should_refresh_committed_entry(self, entry: Optional[dict[str, Any]]) -> bool:
-        if not entry or entry.get("state") != "committed":
+    def should_refresh_live_copy(self, entry: Optional[dict[str, Any]]) -> bool:
+        if not entry:
             return False
         if not (self.args.resume and self.args.apply and self.args.assume_frozen):
             return False
@@ -1058,7 +1212,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--sample-count", type=int, default=64)
     parser.add_argument("--full-diff-limit", type=int, default=10000)
     parser.add_argument("--socket-timeout", type=float, default=30.0)
-    parser.add_argument("--allow-cluster", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--allow-cluster", action="store_true",
+        help="discover Redis Cluster primaries on either endpoint (DB 0 only, no resharding or failover)",
+    )
     args = parser.parse_args(argv)
     if args.apply and args.dry_run:
         raise MigrateError("--apply and --dry-run are mutually exclusive")
@@ -1085,7 +1242,7 @@ def main(argv: list[str]) -> int:
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
         return 130
-    except MigrateError as exc:
+    except (MigrateError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

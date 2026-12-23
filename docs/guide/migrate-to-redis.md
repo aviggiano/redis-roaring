@@ -6,23 +6,52 @@ update the commands your application uses. [Redis bitmaps](https://redis.io/docs
 
 ## Prepare the source and target
 
-- Start with two separate standalone Redis instances. Keep the module loaded on
-  the source and use a Redis 8.12+ target. The migrator reads the legacy module
+- Use separate source and target deployments. Either can be standalone or a
+  Redis Cluster. Keep the module loaded on all source primaries and use
+  Redis 8.12+ on all target primaries. The migrator reads the legacy module
   keys through `R.*` and `R64.*` commands and creates native `bitmap` keys on
   the target. Load legacy Redis snapshots on the source with the module.
+- Allow `INFO` on both endpoints, including standalone servers. The migrator
+  checks `INFO cluster` before scanning so it can detect a sharded deployment.
 - Back up the source and rehearse the migration against a staging target.
   Plan a separate transfer for other Redis key types. The migrator copies only
   `reroaring` and `roaring64` keys.
-- Check your key scope. The examples use database 0. Add `--all-dbs` to discover
-  populated source databases, repeat `--db` to choose specific databases, or
-  use `--pattern` to select keys by name. Use the same scope for dry run and apply.
+- Check your key scope. The examples use database 0. Use `--pattern` to select
+  keys by name. With two standalone servers, you can also add `--all-dbs` to
+  discover populated databases or repeat `--db` to choose specific databases.
+  Use the same scope for dry run and apply.
 
-Use Python 3 to run the tested migrator from the `v1.7.5` release.
+Use Python 3 with the current migrator. The copy in `v1.7.5` rejects clusters.
 
 ```sh
-git clone --depth 1 --branch v1.7.5 https://github.com/aviggiano/redis-roaring.git
+git clone --depth 1 https://github.com/aviggiano/redis-roaring.git
 cd redis-roaring
 ```
+
+### Redis Cluster
+
+If either endpoint is a cluster, add `--allow-cluster` to **every** command
+below, including dry runs and retries. Supply one seed host and port per cluster.
+Use DB 0 on both sides and omit `--all-dbs`. For example, to inventory a cluster
+before copying to another cluster, run
+
+```sh
+python3 tools/redis-bitmap-migrate.py --allow-cluster \
+  --source-host source.example.com --source-port 7000 \
+  --target-host target.example.com --target-port 8000 \
+  --manifest redis-bitmap-plan.json --keep-going
+```
+
+The migration host must reach every advertised primary address. Each side's
+credentials must work on all of its primaries. Allow `CLUSTER SLOTS`,
+`CLUSTER INFO`, and `CLUSTER NODES` on clusters.
+The tool scans each source primary once and routes writes by the final key
+name, including any prefix or suffix. The clusters can have different layouts.
+
+Keep the topology stable throughout each pass. Pause resharding and avoid
+failovers. If the tool detects a change or receives a redirect, it stops even
+with `--keep-going`. Wait for the cluster to stabilize, verify any committed
+keys after a failover, then rerun the full selection with `--resume`.
 
 ## 1. Inventory the keys with a dry run
 

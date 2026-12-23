@@ -84,13 +84,14 @@ empty native bitmap whenever either changes. Lower the RDB version field of a
 regenerated payload back to the oldest target version that must keep working:
 `RESTORE` rejects a payload whose version exceeds the target's own.
 
-An `--apply` run probes the constant once per database during preflight and
+An `--apply` run probes the constant once per database on each target primary and
 fails with that instruction rather than reporting an opaque per-key
 `Bad data format`. The probe writes and immediately deletes the reserved key
-`__bitmap_migrate_seed_probe__` in each database the run will migrate, never in
-a database that is out of scope, and it refuses to run at all if that name is
-already taken rather than overwriting it. A dry run never writes to the target,
-so it cannot detect a stale payload; only `--apply` reports one.
+`__bitmap_migrate_seed_probe__` in each selected database. On a cluster the
+probe name includes a hash tag for a slot owned by the primary being checked.
+Probes expire after 60 seconds if a failure interrupts cleanup.
+An existing probe key aborts preflight without being overwritten. A dry run
+never writes to the target, so only `--apply` can detect a stale payload.
 
 After import, the tool validates the temporary key before finalizing. Finalizing
 uses an atomic rename or replace into the destination key. The tool must preserve
@@ -121,6 +122,11 @@ The manifest drives cleanup and resume. A resumed run must be able to distinguis
 uncommitted temp keys, validated temp keys, committed destination keys, skipped
 keys, and failed keys.
 
+A frozen pass re-exports live copies, including interrupted imports. Only a
+recorded live commit permits automatic replacement. If a rename may have
+succeeded before the manifest recorded it, the frozen pass reports a collision
+and preserves the destination unless the operator supplied `--replace`.
+
 ## Validation Requirements
 
 Validation cannot rely only on `BITCOUNT`. The minimum validation set is:
@@ -143,14 +149,17 @@ checks above are the v1 floor.
 
 ## Cluster Requirements
 
-Cluster support is explicit, not implicit. The v1 tool rejects cluster-enabled
-sources or targets. If a future tool claims cluster support, it must run against
-masters, use DB 0 only, require stable topology with no resharding during the
-migration, route each key by slot, and create same-slot temporary keys so the
-final rename remains atomic.
+Cluster-enabled sources or targets require `--allow-cluster` and DB 0 on both
+sides. The migrator discovers each cluster independently, scans each source
+primary with its own cursor, and routes explicit and scanned keys by slot.
+Build and temporary keys use a deterministic hash tag for the final
+destination's slot, preserving atomic `RENAME` and `RENAMENX` on resume too.
 
-Tools that do not implement those guarantees should reject cluster targets
-instead of performing a best-effort migration.
+Operators must prevent resharding and failover during each pass. The tool
+checks for healthy primaries, full slot coverage, agreement on ownership,
+and active slot transfers before migration, after an apply-mode scan, and
+before reporting success. Redis redirects abort the pass even with
+`--keep-going`. A retry rediscovers the topology and scans from the start.
 
 ## Expected Test Matrix
 
