@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import binascii
 import contextlib
 import hashlib
 import importlib.util
@@ -33,6 +34,8 @@ spec.loader.exec_module(migrate)
 
 
 def encode_resp(value):
+    if isinstance(value, Exception):
+        return b"-%s\r\n" % str(value).encode()
     if isinstance(value, bytes):
         return b"$%d\r\n%s\r\n" % (len(value), value)
     if isinstance(value, str):
@@ -113,7 +116,19 @@ class FakeRedisServer(socketserver.ThreadingTCPServer):
         self.target_dump_payloads = {}
         self.target_dump_counter = 0
         self.commands = []
+        self.replies = {}
         super().__init__(*args)
+
+    def enable_cluster(self):
+        # One primary owns two ranges. The replica must never be contacted.
+        primary = [b"127.0.0.1", self.server_address[1], b"primary"]
+        replica = [b"127.0.0.1", 1, b"replica"]
+        self.replies.update({
+            (b"INFO", b"cluster"): b"cluster_enabled:1\r\n",
+            (b"CLUSTER", b"SLOTS"): [[0, 8191, primary, replica], [8192, 16383, primary]],
+            (b"CLUSTER", b"INFO"): b"cluster_state:ok\r\ncluster_slots_ok:16384\r\n",
+            (b"CLUSTER", b"NODES"): b"primary 127.0.0.1:6379@16379 myself,master - 0 0 1 connected 0-16383",
+        })
 
 
 class FakeRedisHandler(socketserver.BaseRequestHandler):
@@ -132,6 +147,8 @@ class FakeRedisHandler(socketserver.BaseRequestHandler):
             self.request.sendall(encode_resp(reply))
 
     def dispatch(self, command):
+        if tuple(command) in self.server.replies:
+            return self.server.replies[tuple(command)]
         name = command[0].upper()
         if name == b"PING":
             return "PONG"
@@ -371,6 +388,101 @@ class RedisBitmapMigrateTests(unittest.TestCase):
                 warnings.simplefilter("ignore", ResourceWarning)
                 rc = migrate.main(args)
         return rc, stdout.getvalue(), stderr.getvalue()
+
+    def test_cluster_hash_tags_cover_every_slot(self):
+        self.assertEqual(migrate.key_slot(b"foo"), 12182)
+        self.assertEqual(migrate.key_slot(b"prefix{foo}{bar}"), 12182)
+        self.assertEqual(migrate.key_slot(b"foo{}{bar}"), binascii.crc_hqx(b"foo{}{bar}", 0) % 16384)
+        self.assertEqual(migrate.key_slot(b"foo{{bar}}zap"), migrate.key_slot(b"{bar"))
+        for slot in range(16384):
+            self.assertEqual(migrate.key_slot(b"tmp:" + migrate.slot_tags()[slot]), slot)
+
+    def test_cluster_is_opt_in_and_limited_to_db_zero(self):
+        with tempfile.TemporaryDirectory() as tmp, ServerPair() as servers:
+            manifest = Path(tmp) / "manifest.json"
+            for server in (servers.source, servers.target):
+                server.enable_cluster()
+                for flags, message in [
+                    ([], f"{server.mode} cluster mode is enabled"),
+                    (["--allow-cluster", "--db", "1"], "DB 0"),
+                    (["--allow-cluster", "--all-dbs"], "DB 0"),
+                ]:
+                    rc, _, stderr = self.run_migrator(
+                        servers.args(manifest, "--apply", "--assume-frozen", *flags)
+                    )
+                    self.assertEqual(rc, 1)
+                    self.assertIn(message, stderr)
+                    self.assertFalse(manifest.exists())
+                server.replies.clear()
+            self.assertFalse(any(c[0] == b"RESTORE" for c in servers.target.commands))
+            rc, _, stderr = self.run_migrator(servers.args(manifest, "--allow-cluster", "--db", "2"))
+            self.assertEqual(rc, 0, stderr)
+
+    def test_cluster_rejects_missing_slots_and_resharding_before_writes(self):
+        with tempfile.TemporaryDirectory() as tmp, ServerPair() as servers:
+            manifest = Path(tmp) / "manifest.json"
+            servers.source.enable_cluster()
+            replies = servers.source.replies
+            slots = replies[b"CLUSTER", b"SLOTS"]
+            for command, value, message in [
+                (b"SLOTS", slots[:1], "incomplete"),
+                (b"SLOTS", slots + slots[:1], "overlapping"),
+                (b"NODES", replies[b"CLUSTER", b"NODES"] + b" [100->-peer]", "slot migration"),
+                (b"INFO", replies[b"CLUSTER", b"INFO"] + b"cluster_slot_migration_active_tasks:1", "slot migration"),
+            ]:
+                servers.source.enable_cluster()
+                replies[b"CLUSTER", command] = value
+                rc, _, stderr = self.run_migrator(
+                    servers.args(manifest, "--allow-cluster", "--apply", "--assume-frozen")
+                )
+                self.assertEqual(rc, 1)
+                self.assertIn(message, stderr)
+                self.assertFalse(manifest.exists())
+            self.assertFalse(any(c[0] == b"RESTORE" for c in servers.target.commands))
+
+    def test_cluster_source_scans_primary_once_and_stops_on_redirect(self):
+        with tempfile.TemporaryDirectory() as tmp, ServerPair() as servers:
+            manifest = Path(tmp) / "manifest.json"
+            servers.source.enable_cluster()
+            args = servers.args(manifest, "--allow-cluster", "--apply", "--assume-frozen", "--keep-going")
+            servers.source.replies[b"DUMP", b"foo"] = RuntimeError("MOVED 12182 127.0.0.1:7000")
+            rc, _, stderr = self.run_migrator(args)
+            self.assertEqual(rc, 1)
+            self.assertIn("MOVED", stderr)
+            self.assertEqual(servers.target.target, {})
+            self.assertEqual(sum(c[0] == b"SCAN" for c in servers.source.commands), 1)
+
+            del servers.source.replies[b"DUMP", b"foo"]
+            rc, _, stderr = self.run_migrator([*args, "--resume"])
+            self.assertEqual(rc, 0, stderr)
+            self.assertEqual(servers.target.target, servers.source.bits)
+
+    def test_cluster_target_binary_key_dry_run_and_resume(self):
+        key = b"\xff}{}foo"
+        dest = key + b":native"
+        with tempfile.TemporaryDirectory() as tmp, ServerPair(bits={key: {4, 12}}) as servers:
+            servers.target.enable_cluster()
+            manifest = Path(tmp) / "manifest.json"
+            key_file = Path(tmp) / "keys.txt"
+            key_file.write_bytes(key + b"\n")
+            args = servers.args(manifest, "--allow-cluster", "--key-file", str(key_file), "--target-suffix", ":native")
+            rc, _, stderr = self.run_migrator(args)
+            self.assertEqual(rc, 0, stderr)
+            self.assertTrue(all(c[0] in {b"PING", b"INFO", b"CLUSTER"} for c in servers.target.commands))
+            plan = json.loads(manifest.read_text())
+            entry = plan["entries"][0]
+            for field in ("build_key", "temporary_key"):
+                self.assertEqual(migrate.key_slot(entry[field].encode()), migrate.key_slot(dest))
+
+            # Simulate interruption between import and commit.
+            temp = entry["temporary_key"].encode()
+            servers.target.target[temp] = {4, 12}
+            entry.update(state="imported", sample_offsets=[4, 12])
+            manifest.write_text(json.dumps(plan))
+            rc, stdout, stderr = self.run_migrator([*args, "--resume", "--apply", "--assume-frozen"])
+            self.assertEqual(rc, 0, stderr)
+            self.assertIn("from temporary key", stdout)
+            self.assertEqual(servers.target.target, {dest: {4, 12}})
 
     def test_scanned_same_endpoint_apply_snapshots_keys_before_migrating(self):
         class DummyClient:
@@ -783,14 +895,26 @@ class RedisBitmapMigrateTests(unittest.TestCase):
 _HANDED_OUT_PORTS: set[int] = set()
 
 
-def free_tcp_port():
+def free_tcp_port(cluster=False):
     for _ in range(50):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        if port not in _HANDED_OUT_PORTS:
-            _HANDED_OUT_PORTS.add(port)
-            return port
+        if port in _HANDED_OUT_PORTS:
+            continue
+        if cluster:
+            # Redis 6.2 also listens on port + 10000 for the cluster bus.
+            bus_port = port + 10000
+            if bus_port > 65535 or bus_port in _HANDED_OUT_PORTS:
+                continue
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as bus:
+                try:
+                    bus.bind(("127.0.0.1", bus_port))
+                except OSError:
+                    continue
+            _HANDED_OUT_PORTS.add(bus_port)
+        _HANDED_OUT_PORTS.add(port)
+        return port
     raise RuntimeError("could not find an unused TCP port")
 
 
@@ -892,11 +1016,12 @@ def real_redis_client(port, name):
 
 
 class RedisProcess:
-    def __init__(self, server_path, port, data_dir, module_path=None):
+    def __init__(self, server_path, port, data_dir, module_path=None, cluster=False):
         self.server_path = Path(server_path)
         self.port = port
         self.data_dir = Path(data_dir)
         self.module_path = Path(module_path) if module_path is not None else None
+        self.cluster = cluster
         self.proc = None
 
     def __enter__(self):
@@ -912,6 +1037,8 @@ class RedisProcess:
             "--dbfilename", "dump.rdb",
             "--loglevel", "warning",
         ]
+        if self.cluster:
+            args.extend(["--cluster-enabled", "yes", "--cluster-announce-ip", "127.0.0.1"])
         if self.module_path is not None:
             args.extend(["--loadmodule", str(self.module_path)])
         self.proc = subprocess.Popen(
@@ -1007,6 +1134,25 @@ class RealRedisRoaringMigrationTests(unittest.TestCase):
         target = RedisProcess(self.target_server_path, target_port, Path(tmp) / "target")
         return source, target, source_port, target_port
 
+    def start_cluster(self, stack, server_path, data_dir, split, module_path=None):
+        nodes = []
+        for index, slots in enumerate((range(split), range(split, 16384))):
+            port = free_tcp_port(cluster=True)
+            stack.enter_context(RedisProcess(
+                server_path, port, data_dir / str(index), module_path, cluster=True
+            ))
+            client = real_redis_client(port, f"{data_dir.name}-{index}")
+            client.execute(["CLUSTER", "SET-CONFIG-EPOCH", index + 1])
+            client.execute(["CLUSTER", "ADDSLOTS", *slots])
+            nodes.append(client)
+        nodes[0].execute(["CLUSTER", "MEET", "127.0.0.1", nodes[1].endpoint.port])
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if all(b"cluster_state:ok" in node.execute(["CLUSTER", "INFO"]) for node in nodes):
+                return nodes
+            time.sleep(0.1)
+        self.fail(f"cluster did not converge: {[node.execute(['CLUSTER', 'NODES']) for node in nodes]}")
+
     def migrator_args(self, source_port, target_port, manifest, key, *extra):
         return [
             "--source-host", "127.0.0.1",
@@ -1079,6 +1225,38 @@ class RealRedisRoaringMigrationTests(unittest.TestCase):
                 samples.append(candidate)
             candidate += 1
         return samples
+
+    def test_real_cluster_scans_both_primaries_and_routes_prefixed_destinations(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            path = Path(tmp)
+            source = self.start_cluster(stack, self.source_server_path, path / "source", 8192, self.module_path)
+            target = self.start_cluster(stack, self.target_server_path, path / "target", 6144)
+            # Prefixing moves both keys across primaries. The destination slot
+            # for native:roaring also has a different owner in the two layouts.
+            source[0].execute(["R.SETINTARRAY", "roaring", 1, 63, 512])  # slot 5015
+            source[1].execute(["R64.SETINTARRAY", "roaring64", 8, 65537])  # slot 12630
+
+            rc, stdout, stderr = self.run_migrator(self.migrator_scan_args(
+                source[0].endpoint.port, target[0].endpoint.port, path / "manifest.json",
+                "--apply", "--assume-frozen", "--allow-cluster", "--target-prefix", "native:",
+                "--page-size", "2",
+            ))
+
+            self.assertEqual(rc, 0, f"migrator failed:\n{stderr}")
+            self.assertIn("migrated=2", stdout)
+            self.assert_native_bits(target[1], "native:roaring", [1, 63, 512], [0, 62])  # slot 7755
+            self.assert_native_bits(target[0], "native:roaring64", [8, 65537], [7, 9])  # slot 5731
+            for node in target:
+                self.assertEqual(node.execute(["DBSIZE"]), 1)
+
+            # Explicit keys bypass SCAN and must also route away from the seeds.
+            source[1].execute(["R64.SETBIT", "roaring64", 42, 1])
+            rc, _, stderr = self.run_migrator(self.migrator_args(
+                source[0].endpoint.port, target[1].endpoint.port, path / "replace.json", "roaring64",
+                "--allow-cluster", "--target-prefix", "native:", "--replace",
+            ))
+            self.assertEqual(rc, 0, stderr)
+            self.assert_native_bits(target[0], "native:roaring64", [8, 42, 65537], [7, 9])
 
     def test_real_reroaring_migration_preserves_bits_and_ttl(self):
         bits = {1, 2, 5, 100, 65536}
