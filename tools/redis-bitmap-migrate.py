@@ -37,8 +37,10 @@ CLUSTER_SLOTS = 16384
 # replacing the removed BITMAP CONVERT command.
 EMPTY_NATIVE_BITMAP_PAYLOAD = bytes.fromhex("21000800000000000000000f000000000000000000")
 
-# Scratch key used by the preflight seed probe, removed as soon as it is checked.
+# Delete the probe immediately after checking it. Let Redis expire it if a
+# disconnect or slot transfer interrupts cleanup.
 SEED_PROBE_KEY = b"__bitmap_migrate_seed_probe__"
+SEED_PROBE_TTL_MS = 60_000
 
 
 class MigrateError(RuntimeError):
@@ -549,14 +551,14 @@ class BitmapMigrator:
         if exists:
             raise MigrateError(
                 f"preflight probe key {key_to_text(probe_key)} already exists on "
-                f"the target in db {db}; delete it and rerun (add --resume if a "
-                "manifest was already written) so preflight cannot touch real data"
+                f"the target in db {db}. Wait for a previous probe to expire or "
+                "check who owns the key before retrying"
             )
 
         # No REPLACE: the key was just shown to be absent, so a BUSYKEY here means
         # something else created it and the probe must not clobber it.
         try:
-            target.execute(["RESTORE", probe_key, "0", EMPTY_NATIVE_BITMAP_PAYLOAD])
+            target.execute(["RESTORE", probe_key, SEED_PROBE_TTL_MS, EMPTY_NATIVE_BITMAP_PAYLOAD])
         except RedisError as exc:
             if not is_bad_payload_error(exc):
                 # Permissions, a read-only replica, a racing writer: regenerating the
@@ -578,10 +580,10 @@ class BitmapMigrator:
             ) from exc
 
         # The probe key is ours from here: it did not exist and this RESTORE created it.
-        def delete_probe() -> Optional[RedisError]:
+        def delete_probe() -> Optional[Exception]:
             try:
                 target.execute(["DEL", probe_key])
-            except RedisError as exc:
+            except (MigrateError, OSError) as exc:
                 return exc
             return None
 
@@ -604,14 +606,13 @@ class BitmapMigrator:
             delete_probe()
             raise
 
-        # On the success path a failed cleanup is not cosmetic: the probe key is
-        # reserved, so leaving it behind aborts every later run.
+        # A failed DEL can also prevent cleanup of build and temporary keys.
         cleanup_error = delete_probe()
         if cleanup_error is not None:
             raise MigrateError(
                 f"preflight could not delete its probe key "
-                f"{key_to_text(probe_key)} in db {db} ({cleanup_error}); "
-                "delete it before rerunning"
+                f"{key_to_text(probe_key)} in db {db} ({cleanup_error}). "
+                "Resolve the error and wait for the probe to expire before retrying"
             ) from cleanup_error
 
     def target_has_native_bitmaps(self, target: RedisClient) -> bool:
@@ -625,7 +626,10 @@ class BitmapMigrator:
     def discover_cluster(self, client: RedisClient) -> Optional[ClusterTopology]:
         # Never mistake an inaccessible INFO section for a standalone source:
         # SCAN on a single cluster node could silently omit most keys.
-        enabled = parse_info(client.execute(["INFO", "cluster"])).get("cluster_enabled")
+        try:
+            enabled = parse_info(client.execute(["INFO", "cluster"])).get("cluster_enabled")
+        except (RedisError, OSError) as exc:
+            raise MigrateError(f"{client.endpoint.name}: INFO cluster failed: {exc}") from exc
         if enabled == "0":
             return None
         if enabled != "1":
@@ -722,7 +726,10 @@ class BitmapMigrator:
     def migrate_key(self, source: RedisClient, target: RedisClient, db: int, key: bytes) -> None:
         entry_id = self.entry_id(db, key)
         existing = self.manifest.get(entry_id)
-        refresh_committed = self.should_refresh_committed_entry(existing)
+        refresh_live = self.should_refresh_live_copy(existing)
+        # Only a recorded commit authorizes replacement. A redirect during
+        # commit can leave the destination's ownership uncertain.
+        refresh_committed = bool(existing and existing.get("state") == "committed" and refresh_live)
         if existing and existing.get("state") in {"committed", "skipped"} and not refresh_committed:
             self.summary["resumed"] += 1
             return
@@ -773,7 +780,9 @@ class BitmapMigrator:
             print(f"DRY-RUN db={db} key={key_to_text(key)} type={info.source_type} count={info.cardinality}")
             return
 
-        if existing and self.args.resume:
+        # A live import's saved offsets can be stale even when the frozen
+        # source still has the same cardinality and bounds.
+        if existing and self.args.resume and not refresh_live:
             if self.resume_imported_key(target, info, existing, dest_key, temp_key):
                 return
 
@@ -799,8 +808,8 @@ class BitmapMigrator:
         self.summary["migrated"] += 1
         print(f"MIGRATED db={db} key={key_to_text(key)} count={info.cardinality}")
 
-    def should_refresh_committed_entry(self, entry: Optional[dict[str, Any]]) -> bool:
-        if not entry or entry.get("state") != "committed":
+    def should_refresh_live_copy(self, entry: Optional[dict[str, Any]]) -> bool:
+        if not entry:
             return False
         if not (self.args.resume and self.args.apply and self.args.assume_frozen):
             return False

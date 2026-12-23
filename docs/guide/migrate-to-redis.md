@@ -11,6 +11,8 @@ update the commands your application uses. [Redis bitmaps](https://redis.io/docs
   Redis 8.12+ on all target primaries. The migrator reads the legacy module
   keys through `R.*` and `R64.*` commands and creates native `bitmap` keys on
   the target. Load legacy Redis snapshots on the source with the module.
+- Allow `INFO` on both endpoints, including standalone servers. The migrator
+  checks `INFO cluster` before scanning so it can detect a sharded deployment.
 - Back up the source and rehearse the migration against a staging target.
   Plan a separate transfer for other Redis key types. The migrator copies only
   `reroaring` and `roaring64` keys.
@@ -41,8 +43,8 @@ python3 tools/redis-bitmap-migrate.py --allow-cluster \
 ```
 
 The migration host must reach every advertised primary address. Each side's
-credentials must work on all of its primaries. Allow `INFO` on both endpoints
-and `CLUSTER SLOTS`, `CLUSTER INFO`, and `CLUSTER NODES` on clusters.
+credentials must work on all of its primaries. Allow `CLUSTER SLOTS`,
+`CLUSTER INFO`, and `CLUSTER NODES` on clusters.
 The tool scans each source primary once and routes writes by the final key
 name, including any prefix or suffix. The clusters can have different layouts.
 

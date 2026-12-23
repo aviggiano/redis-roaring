@@ -89,6 +89,7 @@ fails with that instruction rather than reporting an opaque per-key
 `Bad data format`. The probe writes and immediately deletes the reserved key
 `__bitmap_migrate_seed_probe__` in each selected database. On a cluster the
 probe name includes a hash tag for a slot owned by the primary being checked.
+Probes expire after 60 seconds if a failure interrupts cleanup.
 An existing probe key aborts preflight without being overwritten. A dry run
 never writes to the target, so only `--apply` can detect a stale payload.
 
@@ -120,6 +121,11 @@ Each key entry must include at least:
 The manifest drives cleanup and resume. A resumed run must be able to distinguish
 uncommitted temp keys, validated temp keys, committed destination keys, skipped
 keys, and failed keys.
+
+A frozen pass re-exports live copies, including interrupted imports. Only a
+recorded live commit permits automatic replacement. If a rename may have
+succeeded before the manifest recorded it, the frozen pass reports a collision
+and preserves the destination unless the operator supplied `--replace`.
 
 ## Validation Requirements
 

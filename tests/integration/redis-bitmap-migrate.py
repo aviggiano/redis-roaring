@@ -418,6 +418,18 @@ class RedisBitmapMigrateTests(unittest.TestCase):
             rc, _, stderr = self.run_migrator(servers.args(manifest, "--allow-cluster", "--db", "2"))
             self.assertEqual(rc, 0, stderr)
 
+    def test_denied_info_cluster_identifies_endpoint_before_writes(self):
+        with tempfile.TemporaryDirectory() as tmp, ServerPair() as servers:
+            manifest = Path(tmp) / "manifest.json"
+            for server in (servers.source, servers.target):
+                server.replies[b"INFO", b"cluster"] = RuntimeError("NOPERM cannot run INFO")
+                rc, _, stderr = self.run_migrator(servers.args(manifest, "--apply", "--assume-frozen"))
+                self.assertEqual(rc, 1)
+                self.assertIn(f"{server.mode}: INFO cluster failed: NOPERM", stderr)
+                self.assertFalse(manifest.exists())
+                server.replies.clear()
+            self.assertFalse(any(c[0] == b"RESTORE" for c in servers.target.commands))
+
     def test_cluster_rejects_missing_slots_and_resharding_before_writes(self):
         with tempfile.TemporaryDirectory() as tmp, ServerPair() as servers:
             manifest = Path(tmp) / "manifest.json"
@@ -441,7 +453,7 @@ class RedisBitmapMigrateTests(unittest.TestCase):
             self.assertFalse(any(c[0] == b"RESTORE" for c in servers.target.commands))
 
     def test_cluster_source_scans_primary_once_and_stops_on_redirect(self):
-        with tempfile.TemporaryDirectory() as tmp, ServerPair() as servers:
+        with tempfile.TemporaryDirectory() as tmp, ServerPair(bits={b"foo": {1}, b"bar": {2}}) as servers:
             manifest = Path(tmp) / "manifest.json"
             servers.source.enable_cluster()
             args = servers.args(manifest, "--allow-cluster", "--apply", "--assume-frozen", "--keep-going")
@@ -450,12 +462,29 @@ class RedisBitmapMigrateTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("MOVED", stderr)
             self.assertEqual(servers.target.target, {})
+            self.assertNotIn([b"EXISTS", b"bar"], servers.source.commands)
             self.assertEqual(sum(c[0] == b"SCAN" for c in servers.source.commands), 1)
 
             del servers.source.replies[b"DUMP", b"foo"]
             rc, _, stderr = self.run_migrator([*args, "--resume"])
             self.assertEqual(rc, 0, stderr)
             self.assertEqual(servers.target.target, servers.source.bits)
+
+    def test_cluster_rechecks_ownership_after_scan_before_copying(self):
+        with tempfile.TemporaryDirectory() as tmp, ServerPair() as servers:
+            servers.source.enable_cluster()
+
+            class ReshardDuringScan(migrate.BitmapMigrator):
+                def scan_keys(self, source):
+                    yield from super().scan_keys(source)
+                    slots = servers.source.replies[b"CLUSTER", b"SLOTS"]
+                    slots[1][2] = [b"127.0.0.1", 7000, b"other-primary"]
+
+            args = servers.args(Path(tmp) / "manifest.json", "--allow-cluster", "--apply", "--assume-frozen")
+            with self.assertRaisesRegex(migrate.ClusterError, "slot ownership changed"):
+                ReshardDuringScan(migrate.parse_args(args)).run()
+            self.assertEqual(servers.target.target, {})
+            self.assertNotIn([b"EXISTS", b"foo"], servers.source.commands)
 
     def test_cluster_target_binary_key_dry_run_and_resume(self):
         key = b"\xff}{}foo"
@@ -474,15 +503,60 @@ class RedisBitmapMigrateTests(unittest.TestCase):
             for field in ("build_key", "temporary_key"):
                 self.assertEqual(migrate.key_slot(entry[field].encode()), migrate.key_slot(dest))
 
-            # Simulate interruption between import and commit.
+            # Interrupt a frozen import before validation, then reuse the temp.
             temp = entry["temporary_key"].encode()
-            servers.target.target[temp] = {4, 12}
-            entry.update(state="imported", sample_offsets=[4, 12])
-            manifest.write_text(json.dumps(plan))
-            rc, stdout, stderr = self.run_migrator([*args, "--resume", "--apply", "--assume-frozen"])
+            servers.target.replies[b"TYPE", temp] = RuntimeError(f"MOVED {migrate.key_slot(temp)} 127.0.0.1:7000")
+            apply_args = [*args, "--resume", "--apply", "--assume-frozen"]
+            rc, _, stderr = self.run_migrator(apply_args)
+            self.assertEqual(rc, 1)
+            self.assertIn("MOVED", stderr)
+            self.assertEqual(servers.target.target, {temp: {4, 12}})
+            del servers.target.replies[b"TYPE", temp]
+            rc, stdout, stderr = self.run_migrator(apply_args)
             self.assertEqual(rc, 0, stderr)
             self.assertIn("from temporary key", stdout)
             self.assertEqual(servers.target.target, {dest: {4, 12}})
+
+    def test_cluster_frozen_retry_reexports_an_interrupted_live_copy(self):
+        with tempfile.TemporaryDirectory() as tmp, ServerPair(bits={1, 2, 5}) as servers:
+            servers.target.enable_cluster()
+            manifest = Path(tmp) / "manifest.json"
+            args = servers.args(manifest, "--allow-cluster", "--apply")
+            servers.target.replies[b"EXISTS", b"foo"] = RuntimeError("MOVED 12182 127.0.0.1:7000")
+            rc, _, stderr = self.run_migrator([*args, "--allow-live-copy"])
+            self.assertEqual(rc, 1)
+            self.assertIn("MOVED", stderr)
+            self.assertEqual(json.loads(manifest.read_text())["entries"][0]["state"], "validated")
+
+            # Change an interior bit while preserving cardinality and both bounds.
+            del servers.target.replies[b"EXISTS", b"foo"]
+            servers.source.bits[b"foo"] = {1, 3, 5}
+            rc, _, stderr = self.run_migrator([*args, "--resume", "--assume-frozen"])
+            self.assertEqual(rc, 0, stderr)
+            self.assertEqual(servers.target.target, servers.source.bits)
+            entry = json.loads(manifest.read_text())["entries"][0]
+            self.assertEqual(entry["full_diff_offsets"], [1, 3, 5])
+            self.assertTrue(entry["source_writes_frozen"])
+
+    def test_cluster_frozen_retry_preserves_destination_after_uncertain_commit(self):
+        with tempfile.TemporaryDirectory() as tmp, ServerPair(bits={1, 2, 5}) as servers:
+            servers.target.enable_cluster()
+            manifest = Path(tmp) / "manifest.json"
+            args = servers.args(manifest, "--allow-cluster", "--apply")
+            rc, _, stderr = self.run_migrator([*args, "--allow-live-copy"])
+            self.assertEqual(rc, 0, stderr)
+
+            # The rename landed, but the client never recorded its success.
+            data = json.loads(manifest.read_text())
+            entry = data["entries"][0]
+            entry["state"] = "committing"
+            del entry["committed_at_ms"]
+            manifest.write_text(json.dumps(data))
+            servers.source.bits[b"foo"] = {1, 3, 5}
+            rc, _, stderr = self.run_migrator([*args, "--resume", "--assume-frozen"])
+            self.assertEqual(rc, 1)
+            self.assertIn("destination key already exists", stderr)
+            self.assertEqual(servers.target.target, {b"foo": {1, 2, 5}})
 
     def test_scanned_same_endpoint_apply_snapshots_keys_before_migrating(self):
         class DummyClient:
@@ -695,7 +769,7 @@ class RedisBitmapMigrateTests(unittest.TestCase):
             self.assertGreater(min(probe_positions), min(select_positions))
 
     def test_preflight_fails_when_it_cannot_delete_its_probe_key(self):
-        """A stranded probe key blocks every later run, so never pass silently."""
+        """Report cleanup errors even though Redis will expire the probe."""
         with tempfile.TemporaryDirectory() as tmp, ServerPair(
             bits={3, 9}, target_deny_commands=["DEL"]
         ) as servers:
@@ -708,6 +782,7 @@ class RedisBitmapMigrateTests(unittest.TestCase):
             self.assertEqual(stdout, "")
             self.assertIn("could not delete its probe key", stderr)
             self.assertIn("NOPERM", stderr)
+            self.assertIn(migrate.SEED_PROBE_KEY, servers.target.target_expire_at_ms)
             # Preflight aborted, so nothing was migrated.
             self.assertNotIn(b"foo", servers.target.target)
 
