@@ -151,40 +151,40 @@ These benchmarks compare the standalone module with uncompressed, string-backed 
 <!-- BEGIN_PERFORMANCE -->
 |               OP |     TIME/OP (us) |     ST.DEV. (us) |
 | ---------------- | ---------------- | ---------------- |
-|         R.SETBIT |            17.53 |            20.90 |
-|       R64.SETBIT |            17.67 |            20.85 |
-|           SETBIT |            16.63 |            20.82 |
-|         R.GETBIT |            18.17 |            12.50 |
-|       R64.GETBIT |            17.67 |            12.28 |
-|           GETBIT |            14.78 |            10.81 |
-|       R.BITCOUNT |             9.23 |             0.04 |
-|     R64.BITCOUNT |             9.27 |             0.02 |
-|         BITCOUNT |            28.67 |             0.15 |
-|         R.BITPOS |             9.37 |             0.04 |
-|       R64.BITPOS |             9.36 |             0.03 |
-|           BITPOS |            17.39 |             0.25 |
-|      R.BITOP NOT |            38.76 |             0.91 |
-|    R64.BITOP NOT |            41.12 |             0.89 |
-|        BITOP NOT |           156.66 |             1.12 |
-|      R.BITOP AND |            12.96 |             0.17 |
-|    R64.BITOP AND |            12.61 |             0.12 |
-|        BITOP AND |           150.51 |             2.22 |
-|       R.BITOP OR |            19.51 |             0.66 |
-|     R64.BITOP OR |            19.80 |             0.45 |
-|         BITOP OR |           252.68 |             4.23 |
-|      R.BITOP XOR |            19.23 |             0.61 |
-|    R64.BITOP XOR |            19.30 |             0.43 |
-|        BITOP XOR |           178.58 |             2.33 |
-|    R.BITOP ANDOR |            36.76 |             0.11 |
-|  R64.BITOP ANDOR |            37.01 |             0.13 |
-|      BITOP ANDOR |           239.22 |             3.45 |
-|      R.BITOP ONE |            42.81 |             0.42 |
-|    R64.BITOP ONE |            46.86 |             0.55 |
-|        BITOP ONE |           262.88 |             3.97 |
-|            R.MIN |            33.77 |             0.06 |
-|          R64.MIN |            34.55 |             0.16 |
-|              MIN |            34.02 |             0.06 |
-|            R.MAX |            33.92 |             0.05 |
-|          R64.MAX |            34.06 |             0.05 |
-|              MAX |            33.80 |             0.05 |
+|         R.SETBIT |            32.43 |            15.96 |
+|       R64.SETBIT |            32.50 |            16.44 |
+|           SETBIT |            31.24 |            16.03 |
+|         R.GETBIT |            31.82 |             8.53 |
+|       R64.GETBIT |            31.57 |             9.27 |
+|           GETBIT |            30.65 |             9.33 |
+|       R.BITCOUNT |            31.93 |             0.16 |
+|     R64.BITCOUNT |            30.40 |             0.03 |
+|         BITCOUNT |            59.20 |             0.20 |
+|         R.BITPOS |            31.29 |             0.07 |
+|       R64.BITPOS |            31.04 |             0.05 |
+|           BITPOS |            44.24 |             0.42 |
+|      R.BITOP NOT |            72.31 |             1.22 |
+|    R64.BITOP NOT |            76.16 |             1.28 |
+|        BITOP NOT |           230.97 |             1.54 |
+|      R.BITOP AND |            36.14 |             0.23 |
+|    R64.BITOP AND |            35.90 |             0.16 |
+|        BITOP AND |           273.39 |             4.26 |
+|       R.BITOP OR |            46.84 |             0.97 |
+|     R64.BITOP OR |            47.49 |             0.68 |
+|         BITOP OR |           396.21 |             6.51 |
+|      R.BITOP XOR |            46.21 |             0.92 |
+|    R64.BITOP XOR |            46.39 |             0.66 |
+|        BITOP XOR |           240.19 |             3.39 |
+|    R.BITOP ANDOR |            35.01 |             0.15 |
+|  R64.BITOP ANDOR |            38.63 |             0.53 |
+|      BITOP ANDOR |           503.94 |             8.90 |
+|      R.BITOP ONE |            44.77 |             0.63 |
+|    R64.BITOP ONE |            51.44 |             0.89 |
+|        BITOP ONE |           390.22 |             6.38 |
+|            R.MIN |            31.54 |             0.05 |
+|          R64.MIN |            31.38 |             0.04 |
+|              MIN |            31.88 |             0.19 |
+|            R.MAX |            31.20 |             0.03 |
+|          R64.MAX |            31.65 |             0.04 |
+|              MAX |            31.26 |             0.05 |
 <!-- END_PERFORMANCE -->
